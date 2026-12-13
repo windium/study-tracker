@@ -1,0 +1,15 @@
+# dependencies
+node_modules/
+
+# environment files (real secrets never committed)
+.env
+.env.*
+!.env.example
+
+# build output
+dist/
+build/
+
+# logs and OS files
+*.log
+.DS_Store
