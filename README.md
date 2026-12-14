@@ -145,7 +145,261 @@ Every error, including an unknown URL, has the same JSON shape:
 
 ## 4. Testing evidence
 
-EVIDENCE_PLACEHOLDER
+All of the following is real output from the running Compose stack, copied from the terminal. The commands are in [`scripts/api-checks.sh`](scripts/api-checks.sh) and the raw log is in [`docs/evidence.txt`](docs/evidence.txt). `jq` is only used to shorten some list outputs.
+
+### Seeding
+
+The seed upserts by natural keys, so running it twice inserts nothing the second time.
+
+```text
+$ docker compose exec api node seed.js
+Connected to MongoDB (attempt 1/3)
+Seed finished: 3 new course(s), 7 new task(s) (0 course(s) and 0 task(s) already existed).
+
+$ docker compose exec api node seed.js
+Connected to MongoDB (attempt 1/3)
+Seed finished: 0 new course(s), 0 new task(s) (3 course(s) and 7 task(s) already existed).
+```
+
+### 1. `docker compose ps`
+
+Only `nginx` has a published port (`0.0.0.0:8080->80/tcp`). `api` (3000) and `mongo` (27017) only expose their ports inside the Compose network.
+
+```text
+$ docker compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+SERVICE   IMAGE                 STATUS                    PORTS
+api       study-tracker-api     Up 33 seconds (healthy)   3000/tcp
+mongo     mongo:9.0.9           Up 39 seconds (healthy)   27017/tcp
+nginx     study-tracker-nginx   Up 33 seconds             0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
+```
+
+### 2. Error responses
+
+Every error row of Section 3 goes through the one error handler and comes back with the same `{ "error": { status, message, details? } }` shape. The last request shows that `id` and `createdAt` sent by the client are ignored and that the code is stored in upper case.
+
+```text
+# Malformed JSON in the request body
+
+$ curl -si -X POST http://localhost:8080/api/courses -H 'Content-Type: application/json' -d '{"name": "Broken", ' | sed -n '1p;$p'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"message":"Invalid JSON"}}
+# Malformed id
+
+$ curl -si http://localhost:8080/api/courses/not-an-id | sed -n '1p;$p'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"message":"Invalid id","details":[{"field":"_id","message":"Malformed id"}]}}
+# Unknown (well-formed) id
+
+$ curl -si http://localhost:8080/api/courses/000000000000000000000000 | sed -n '1p;$p'
+HTTP/1.1 404 Not Found
+{"error":{"status":404,"message":"Course not found"}}
+# Validation failure (empty title, unknown status)
+
+$ curl -si -X POST http://localhost:8080/api/tasks -H 'Content-Type: application/json' -d '{"title": "", "status": "later", "course": "6b202362c10b387fc02fcc52"}' | sed -n '1p;$p'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"message":"Validation failed","details":[{"field":"title","message":"Title is required"},{"field":"status","message":"Status must be one of: todo, doing, done"}]}}
+# Validators also run on update
+
+$ curl -si -X PATCH http://localhost:8080/api/courses/6b202362c10b387fc02fcc52 -H 'Content-Type: application/json' -d '{"name": "W"}' | sed -n '1p;$p'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"message":"Validation failed","details":[{"field":"name","message":"Name must be at least 2 characters"}]}}
+# Duplicate course code (stored in upper case, so web309 == WEB309)
+
+$ curl -si -X POST http://localhost:8080/api/courses -H 'Content-Type: application/json' -d '{"name": "Web Programming again", "code": "web309"}' | sed -n '1p;$p'
+HTTP/1.1 409 Conflict
+{"error":{"status":409,"message":"Duplicate value","details":[{"field":"code","message":"code already exists"}]}}
+# Deleting a course that still has tasks
+
+$ curl -si -X DELETE http://localhost:8080/api/courses/6b202362c10b387fc02fcc52 | sed -n '1p;$p'
+HTTP/1.1 409 Conflict
+{"error":{"status":409,"message":"Cannot delete course WEB309: it still has 3 task(s). Delete them first."}}
+# Creating a task for a course that does not exist
+
+$ curl -si -X POST http://localhost:8080/api/tasks -H 'Content-Type: application/json' -d '{"title": "Orphan", "course": "000000000000000000000000"}' | sed -n '1p;$p'
+HTTP/1.1 404 Not Found
+{"error":{"status":404,"message":"Course not found: a task can only be created for an existing course"}}
+# Unknown URL
+
+$ curl -si http://localhost:8080/api/nothing-here | sed -n '1p;$p'
+HTTP/1.1 404 Not Found
+{"error":{"status":404,"message":"Cannot GET /api/nothing-here"}}
+# Fields the client may not set are ignored (id, createdAt)
+
+$ curl -si -X POST http://localhost:8080/api/courses -H 'Content-Type: application/json' -d '{"name": "Operating Systems", "code": "os301", "id": "123", "createdAt": "2000-01-01"}' | sed -n '1p;$p'
+HTTP/1.1 201 Created
+{"name":"Operating Systems","code":"OS301","createdAt":"2026-12-14T17:12:03.436Z","updatedAt":"2026-12-14T17:12:03.436Z","id":"6b2023631355b9ab112a7692"}
+```
+
+### 3. Task listing
+
+Newest first, the `course` field is the course object (`id`, `name`, `code`), and invalid filter values are a `400`.
+
+```text
+# Status filter
+
+$ curl -s 'http://localhost:8080/api/tasks?status=done' | jq -c '{page, limit, total, items: [.items[] | {title, status, course: .course.code}]}'
+{"page":1,"limit":10,"total":2,"items":[{"title":"Review graph traversal notes","status":"done","course":"ALG210"},{"title":"Read the Express 5 routing guide","status":"done","course":"WEB309"}]}
+
+# Course filter
+
+$ curl -s 'http://localhost:8080/api/tasks?course=6b202362c10b387fc02fcc53' | jq -c '{page, limit, total, items: [.items[] | {title, course}]}'
+{"page":1,"limit":10,"total":2,"items":[{"title":"Practice aggregation pipelines","course":{"code":"DB201","name":"Database Systems","id":"6b202362c10b387fc02fcc53"}},{"title":"Revise MongoDB indexes","course":{"code":"DB201","name":"Database Systems","id":"6b202362c10b387fc02fcc53"}}]}
+
+# Page two with limit=2 (newest first)
+
+$ curl -s 'http://localhost:8080/api/tasks?page=2&limit=2' | jq .
+{
+  "items": [
+    {
+      "course": {
+        "code": "DB201",
+        "name": "Database Systems",
+        "id": "6b202362c10b387fc02fcc53"
+      },
+      "title": "Practice aggregation pipelines",
+      "createdAt": "2026-12-14T17:12:02.279Z",
+      "status": "todo",
+      "updatedAt": "2026-12-14T17:12:03.012Z",
+      "id": "6b202362c10b387fc02fcc59"
+    },
+    {
+      "course": {
+        "code": "DB201",
+        "name": "Database Systems",
+        "id": "6b202362c10b387fc02fcc53"
+      },
+      "title": "Revise MongoDB indexes",
+      "createdAt": "2026-12-14T17:12:02.277Z",
+      "status": "doing",
+      "updatedAt": "2026-12-14T17:12:03.009Z",
+      "id": "6b202362c10b387fc02fcc58"
+    }
+  ],
+  "page": 2,
+  "limit": 2,
+  "total": 7
+}
+
+# Invalid filter values
+
+$ curl -si 'http://localhost:8080/api/tasks?status=finished' | sed -n '1p;$p'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"message":"Invalid status","details":[{"field":"status","message":"status must be one of: todo, doing, done"}]}}
+
+$ curl -si 'http://localhost:8080/api/tasks?course=abc' | sed -n '1p;$p'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"message":"Invalid id","details":[{"field":"course","message":"Malformed course id"}]}}
+
+$ curl -si 'http://localhost:8080/api/tasks?limit=500' | sed -n '1p;$p'
+HTTP/1.1 400 Bad Request
+{"error":{"status":400,"message":"Invalid limit","details":[{"field":"limit","message":"limit must be a whole number between 1 and 50"}]}}
+```
+
+### 4. Persistence
+
+The task created before `docker compose down` is still there after `docker compose up -d`, because MongoDB keeps its data in the named volume `mongo-data`, which `down` does not remove. **`docker compose down -v` would also have deleted that volume, so the database (and this task) would have been gone and MongoDB would start empty.**
+
+```text
+$ curl -si http://localhost:8080/api/tasks/6b2023631355b9ab112a7693 | sed -n '1p;$p'
+HTTP/1.1 200 OK
+{"title":"Persistence check","course":{"code":"DB201","name":"Database Systems","id":"6b202362c10b387fc02fcc53"},"status":"todo","dueDate":"2026-12-31T00:00:00.000Z","createdAt":"2026-12-14T17:12:03.545Z","updatedAt":"2026-12-14T17:12:03.545Z","id":"6b2023631355b9ab112a7693"}
+
+$ docker compose down
+ Container study-tracker-nginx-1 Stopping 
+ Container study-tracker-nginx-1 Stopped 
+ Container study-tracker-nginx-1 Removing 
+ Container study-tracker-nginx-1 Removed 
+ Container study-tracker-api-1 Stopping 
+ Container study-tracker-api-1 Stopped 
+ Container study-tracker-api-1 Removing 
+ Container study-tracker-api-1 Removed 
+ Container study-tracker-mongo-1 Stopping 
+ Container study-tracker-mongo-1 Stopped 
+ Container study-tracker-mongo-1 Removing 
+ Container study-tracker-mongo-1 Removed 
+ Network study-tracker_default Removing 
+ Network study-tracker_default Removed 
+
+$ docker compose up -d
+ Network study-tracker_default Creating 
+ Network study-tracker_default Created 
+ Container study-tracker-mongo-1 Creating 
+ Container study-tracker-mongo-1 Created 
+ Container study-tracker-api-1 Creating 
+ Container study-tracker-api-1 Created 
+ Container study-tracker-nginx-1 Creating 
+ Container study-tracker-nginx-1 Created 
+ Container study-tracker-mongo-1 Starting 
+ Container study-tracker-mongo-1 Started 
+ Container study-tracker-mongo-1 Waiting 
+ Container study-tracker-mongo-1 Healthy 
+ Container study-tracker-api-1 Starting 
+ Container study-tracker-api-1 Started 
+ Container study-tracker-nginx-1 Starting 
+ Container study-tracker-nginx-1 Started 
+
+$ until curl -sf http://localhost:8080/api/health > /dev/null; do sleep 1; done; echo API is back
+API is back
+
+$ curl -si http://localhost:8080/api/tasks/6b2023631355b9ab112a7693 | sed -n '1p;$p'
+HTTP/1.1 200 OK
+{"title":"Persistence check","course":{"code":"DB201","name":"Database Systems","id":"6b202362c10b387fc02fcc53"},"status":"todo","dueDate":"2026-12-31T00:00:00.000Z","createdAt":"2026-12-14T17:12:03.545Z","updatedAt":"2026-12-14T17:12:03.545Z","id":"6b2023631355b9ab112a7693"}
+```
+
+### 5. Client refresh
+
+Opening (or refreshing) `/courses/<id>` directly in the browser returns `200` with `index.html` (the `<div id="root">` and the bundle), thanks to `try_files $uri $uri/ /index.html` in `nginx.conf`. React Router then renders the course page. The same was checked in a real (headless Chromium) browser against the Compose stack: loading `/courses/<id>` directly and then reloading it both returned `200` and rendered the course with its tasks.
+
+![Course page after a browser refresh in the Compose stack](docs/screenshots/04-course-page-after-refresh.png)
+
+More screenshots: [tasks page](docs/screenshots/01-tasks.png), [status filter](docs/screenshots/02-filter-done.png), [duplicate code message](docs/screenshots/03-duplicate-code.png), [deleting a course that has tasks](docs/screenshots/05-delete-course-409.png).
+
+```text
+$ curl -si http://localhost:8080/courses/6b202362c10b387fc02fcc52 | grep -E '^HTTP|^Content-Type|<div id="root">|<script'
+HTTP/1.1 200 OK
+Content-Type: text/html
+    <script type="module" crossorigin src="/assets/index-DsXyCydU.js"></script>
+    <div id="root"></div>
+```
+
+### 6. A deliberate failure
+
+With the API container stopped, nginx can no longer reach `api:3000` (the name does not even resolve any more), so nginx itself answers **`502 Bad Gateway`**: nginx is working, the upstream behind it is not. Our `error_page` rule makes nginx return that 502 as JSON in the same shape instead of its default HTML page. After `docker compose start api` the same request is `200` again.
+
+```text
+$ docker compose stop api
+ Container study-tracker-api-1 Stopping 
+ Container study-tracker-api-1 Stopped 
+
+$ curl -si http://localhost:8080/api/tasks | sed -n '1p;$p'
+HTTP/1.1 502 Bad Gateway
+{"error":{"status":502,"message":"The API is not reachable right now. Please try again later."}}
+
+$ docker compose start api
+ Container study-tracker-mongo-1 Waiting 
+ Container study-tracker-mongo-1 Healthy 
+ Container study-tracker-api-1 Starting 
+ Container study-tracker-api-1 Started 
+
+$ until curl -sf http://localhost:8080/api/health > /dev/null; do sleep 1; done; curl -si 'http://localhost:8080/api/tasks?limit=1' | sed -n 1p
+HTTP/1.1 200 OK
+```
+
+### 7. MongoDB authentication
+
+Without credentials MongoDB refuses the command; with the root user from `.env` it works (4 courses). The password is only ever read from the environment, it is not typed on the command line.
+
+```text
+# Without credentials
+
+$ docker compose exec mongo mongosh --quiet --eval 'db.getSiblingDB("study-tracker").courses.countDocuments()'
+MongoServerError: Command aggregate requires authentication
+
+# With the root user from .env
+
+$ docker compose exec mongo mongosh --quiet -u "$MONGO_ROOT_USER" -p "$MONGO_ROOT_PASSWORD" --authenticationDatabase admin --eval 'db.getSiblingDB("study-tracker").courses.countDocuments()'
+4
+```
 
 ---
 
