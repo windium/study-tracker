@@ -2,7 +2,8 @@ import { Link } from 'react-router';
 import { STATUSES, STATUS_LABELS } from '../status.js';
 
 function formatDate(value) {
-  return value ? new Date(value).toLocaleDateString() : '—';
+  // Due dates are stored as midnight UTC, so show them in UTC to avoid an off-by-one day
+  return value ? new Date(value).toLocaleDateString(undefined, { timeZone: 'UTC' }) : '—';
 }
 
 export default function TaskList({ tasks, onStatusChange, onDelete, showCourse = true, busyId }) {
